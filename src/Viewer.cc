@@ -164,7 +164,7 @@ void Viewer::Run()
     mbFinished = false;
     mbStopped = false;
 
-    pangolin::CreateWindowAndBind("ORB-SLAM3: Map Viewer",1024,768);
+    pangolin::CreateWindowAndBind("ORB-SLAM3-yolo: Map Viewer",1024,768);
 
     // 3D Mouse handler requires depth testing to be enabled
     glEnable(GL_DEPTH_TEST);
@@ -204,7 +204,7 @@ void Viewer::Run()
     Twc.SetIdentity();
     pangolin::OpenGlMatrix Ow; // Oriented with g in the z axis
     Ow.SetIdentity();
-    cv::namedWindow("ORB-SLAM3: Current Frame");
+    cv::namedWindow("ORB-SLAM3-yolo: Current Frame");
 
     bool bFollow = true;
     bool bLocalizationMode = false;
@@ -335,7 +335,79 @@ void Viewer::Run()
             cv::resize(toShow, toShow, cv::Size(width, height));
         }
 
-        cv::imshow("ORB-SLAM3: Current Frame",toShow);
+        // resize mask to the same size as toShow if mask is not empty
+        // if (toShow.size() != mask.size()){
+        //     cv::resize(mask, mask, cv::Size(toShow.cols, toShow.rows));
+        // }
+        // std:: cout<<"toShow.size() = "<<toShow.size()<< " mask.size() = "<<mask.size()<<std::endl;
+
+        // Yolo
+        {
+            std::unique_lock<std::mutex> lock(mMutexPAFinsh);
+            for (auto vit = mmDetectMap.begin(); vit != mmDetectMap.end(); vit++)//mmDetectMap的键值是检测出的类别，比如人，而真值是人对应会有检测出的人位置的矩形框
+            {
+                if (vit->second.size() != 0)
+                {
+                    for (auto area : vit->second)
+                    {
+                        cv::rectangle(toShow, area, cv::Scalar(0, 0, 255), 1);//在原图上绘制矩形
+                        cv::putText(toShow,//在 toShow 图像上绘制文本
+                                    vit->first,//类别
+                                    cv::Point(area.x, area.y),
+                                    cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar(0, 0, 0), 2);
+                    }
+                }
+            }
+        }
+
+        
+        //std:: cout<<"0toShow.size() = "<<toShow.size()<< " mask.size() = "<<mask.size()<<std::endl;
+        if (mask.empty())
+        {
+            mask = cv::Mat::zeros(toShow.size(), CV_8UC3);
+        }
+        else if (toShow.size() != mask.size())
+        {
+            cv::resize(mask, mask, cv::Size(toShow.cols, toShow.rows));
+        }
+
+        if (toShow.size() == mask.size()){
+            cv::addWeighted(toShow, 0.5, mask, 0.5, 0, toShow);
+            
+        }else
+        {
+            cv::resize(mask, mask, cv::Size(toShow.cols, toShow.rows));
+            cv::addWeighted(toShow, 0.5, mask, 0.5, 0, toShow);
+            //std::cout << "跳过 " << std::endl;
+        }
+        if (toShow.size() == mask.size()){
+            cv::addWeighted(toShow, 0.5, mask, 0.5, 0, toShow);
+            
+        }else
+        {
+            cv::resize(mask, mask, cv::Size(toShow.cols, toShow.rows));
+            cv::addWeighted(toShow, 0.5, mask, 0.5, 0, toShow);
+            //std::cout << "跳过 " << std::endl;
+        }
+        
+        
+        //yolo
+        // if (!mask.empty()) 
+        // {
+                        
+        //     cv::namedWindow("mask");
+        //     cv::imshow("mask", mask);
+        //     cv::waitKey(1);  // 非阻塞显示，等待1毫秒
+        // }
+        // if (!mDynamicMaskall.empty()) 
+        // {
+                        
+        //     cv::namedWindow("mDynamicMaskall");
+        //     cv::imshow("mDynamicMaskall", mDynamicMaskall);
+        //     cv::waitKey(1);  // 非阻塞显示，等待1毫秒
+        // }
+
+        cv::imshow("ORB-SLAM3-yolo: Current Frame",toShow);
         cv::waitKey(mT);
 
         if(menuReset)

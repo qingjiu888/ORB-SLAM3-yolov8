@@ -64,6 +64,15 @@ public:
     //void SetTrackingPause();
 
     bool both;
+
+    std::vector<cv::Rect2i> mvPersonArea;
+    map<string, vector<cv::Rect2i>> mmDetectMap;
+    cv::Mat mask;
+    cv::Mat mDynamicMaskall;
+    std::mutex mMutexPAFinsh;
+        // 新增：用于存储 mask 数据的 shared_ptr
+    std::shared_ptr<cv::Mat> mask_ptr;
+    std::shared_ptr<cv::Mat> mDynamicMaskall_ptr;
 private:
 
     bool ParseViewerParamFile(cv::FileStorage &fSettings);

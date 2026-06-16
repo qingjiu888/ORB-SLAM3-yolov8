@@ -28,12 +28,27 @@ else()
    message(FATAL_ERROR "The compiler ${CMAKE_CXX_COMPILER} has no C++11 support. Please use a different C++ compiler.")
 endif()
 
+# Disable warnings
+add_definitions(-w)
+
+
 LIST(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake_modules)
 
-find_package(OpenCV 4.4)
+# Set the ONNXRUNTIME_DIR
+#SET (ONNXRUNTIME_DIR </home/pc/code/catkin_ws/src/ORB_SLAM3/Thirdparty/onnxruntime-linux-x64-gpu-1.9.0>)     # Set the path to the ONNX Runtime 
+SET (ONNXRUNTIME_DIR "/home/pc/code/catkin_ws/src/ORB_SLAM3/Thirdparty/onnxruntime-linux-x64-gpu-1.14.1")
+
+
+find_package(OpenCV 3.2.0 QUIET)
+if(NOT OpenCV_FOUND)
+   find_package(OpenCV 2.4.3 QUIET)
    if(NOT OpenCV_FOUND)
-      message(FATAL_ERROR "OpenCV > 4.4 not found.")
+      message(FATAL_ERROR "OpenCV > 2.4.3 not found.")
    endif()
+endif()
+
+find_package(PCL 1.8 REQUIRED)
+
 
 MESSAGE("OPENCV VERSION:")
 MESSAGE(${OpenCV_VERSION})
@@ -42,16 +57,30 @@ find_package(Eigen3 3.1.0 REQUIRED)
 find_package(Pangolin REQUIRED)
 find_package(realsense2)
 
+# 添加对 pcl_ros 的查找
+find_package(catkin REQUIRED COMPONENTS
+    pcl_ros
+)
+
+# 添加 pcl_ros 的包含目录
+include_directories(
+    ${catkin_INCLUDE_DIRS}  # 添加这一行
+)
+
 include_directories(
 ${PROJECT_SOURCE_DIR}
 ${PROJECT_SOURCE_DIR}/include
 ${PROJECT_SOURCE_DIR}/include/CameraModels
 ${PROJECT_SOURCE_DIR}/Thirdparty/Sophus
+${PROJECT_SOURCE_DIR}/Thirdparty/json  
 ${EIGEN3_INCLUDE_DIR}
 ${Pangolin_INCLUDE_DIRS}
+${PCL_INCLUDE_DIRS}
+${ONNXRUNTIME_DIR}/include
 )
 
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/lib)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 
 add_library(${PROJECT_NAME} SHARED
 src/System.cc
@@ -82,6 +111,16 @@ src/GeometricTools.cc
 src/TwoViewReconstruction.cc
 src/Config.cc
 src/Settings.cc
+src/pointcloudmapping.cc
+src/Camera.cc
+src/YoloDetect.cpp
+src/yolov8_seg_onnx.cpp
+src/yolov8_utils.cpp
+src/TrajectoryPlotter.cpp
+src/Hungarian.cpp
+src/UnscentedKalmanFilter.cc
+src/TrajectoryIO.cc
+
 include/System.h
 include/Tracking.h
 include/LocalMapping.h
@@ -111,9 +150,20 @@ include/GeometricTools.h
 include/TwoViewReconstruction.h
 include/SerializationUtils.h
 include/Config.h
-include/Settings.h)
+include/Settings.h
+include/pointcloudmapping.h
+include/Camera.h
+include/YoloDetect.h
+include/yolov8_seg_onnx.h
+include/yolov8_utils.h
+include/TrajectoryPlotter.h
+include/Hungarian.h
+include/UnscentedKalmanFilter.h
+include/TrajectoryIO.h)
+
 
 add_subdirectory(Thirdparty/g2o)
+
 
 target_link_libraries(${PROJECT_NAME}
 ${OpenCV_LIBS}
@@ -123,7 +173,14 @@ ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so
 ${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib/libg2o.so
 -lboost_serialization
 -lcrypto
+${PCL_LIBRARIES}
+${catkin_LIBRARIES} 
+
+${ONNXRUNTIME_DIR}/lib/libonnxruntime.so
+${ONNXRUNTIME_DIR}/lib/libonnxruntime_providers_cuda.so
+${ONNXRUNTIME_DIR}/lib/libonnxruntime_providers_shared.so
 )
+
 
 # If RealSense SDK is found the library is added and its examples compiled
 if(realsense2_FOUND)
@@ -137,7 +194,8 @@ endif()
 
 
 # Build examples
-
+TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME} PRIVATE "${ONNXRUNTIME_DIR}/include")
+TARGET_LINK_LIBRARIES(${PROJECT_NAME} "${ONNXRUNTIME_DIR}/lib/libonnxruntime.so")
 # RGB-D examples
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/RGB-D)
 

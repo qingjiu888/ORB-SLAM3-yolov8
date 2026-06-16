@@ -27,6 +27,10 @@
 #include<string>
 #include<thread>
 #include<opencv2/core/core.hpp>
+#include<opencv2/features2d/features2d.hpp>
+#include<opencv2/highgui/highgui.hpp>
+#include<opencv2/imgproc/imgproc.hpp>
+#include "Camera.h"
 
 #include "Tracking.h"
 #include "FrameDrawer.h"
@@ -39,8 +43,9 @@
 #include "Viewer.h"
 #include "ImuTypes.h"
 #include "Settings.h"
+#include "YoloDetect.h"
 
-
+class PointCloudMapping;
 namespace ORB_SLAM3
 {
 
@@ -79,6 +84,7 @@ class Tracking;
 class LocalMapping;
 class LoopClosing;
 class Settings;
+
 
 class System
 {
@@ -262,6 +268,10 @@ private:
     string mStrVocabularyFilePath;
 
     Settings* settings_;
+    boost::shared_ptr<PointCloudMapping> mpPointCloudMapping;
+
+    // Yolo
+    YoloDetection* mpDetector;
 };
 
 }// namespace ORB_SLAM

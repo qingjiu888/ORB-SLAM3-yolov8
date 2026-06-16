@@ -22,6 +22,10 @@
 
 #include <opencv2/core/core.hpp>
 #include <opencv2/features2d/features2d.hpp>
+#include <opencv2/highgui/highgui.hpp>
+#include <opencv2/imgproc/imgproc.hpp>
+#include <string>
+#include <thread>
 
 #include "Viewer.h"
 #include "FrameDrawer.h"
@@ -36,12 +40,33 @@
 #include "System.h"
 #include "ImuTypes.h"
 #include "Settings.h"
+#include "UnscentedKalmanFilter.h"
+#include <std_msgs/String.h>
 
+
+
+#include "boost/make_shared.hpp"
+#include <condition_variable>
 #include "GeometricCamera.h"
 
 #include <mutex>
 #include <unordered_set>
+#include "YoloDetect.h"
 
+#include "Hungarian.h"
+#include "TrajectoryPlotter.h"
+#include "pointcloudmapping.h"
+#include <pcl/common/projection_matrix.h>
+#include <pcl/common/transforms.h>
+#include <pcl/filters/passthrough.h>
+#include <pcl/io/pcd_io.h>
+#include <pcl/visualization/cloud_viewer.h>
+#include <ros/ros.h>
+#include <visualization_msgs/Marker.h>
+#include <visualization_msgs/MarkerArray.h>
+
+class PointCloudMapping;
+class TrajectoryPlotter;
 namespace ORB_SLAM3
 {
 
@@ -53,15 +78,32 @@ class LoopClosing;
 class System;
 class Settings;
 
+
+struct OutputParams {
+	int id;
+	float confidence;
+	cv::Rect box;
+	cv::RotatedRect rotatedBox;
+	cv::Mat boxMask;
+};
+struct TrajectoryStatistics {
+    int trajectory_id;
+    int lost_start_frame;      // 开始丢失的帧号
+    double lost_start_time;    // 开始丢失的时间戳
+    bool is_recovered;         // 是否已恢复
+    int recovered_frame;       // 恢复时的帧号
+    double recovered_time;     // 恢复时的时间戳
+    bool id_kept;              // 恢复后ID是否保持不变（始终为true，因为同一轨迹）
+};
 class Tracking
 {  
 
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     Tracking(System* pSys, ORBVocabulary* pVoc, FrameDrawer* pFrameDrawer, MapDrawer* pMapDrawer, Atlas* pAtlas,
-             KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq=std::string());
+            boost::shared_ptr<PointCloudMapping> pPointCloud,KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq=std::string());
 
-    ~Tracking();
+    ~Tracking() ;
 
     // Parse the config file
     bool ParseCamParamFile(cv::FileStorage &fSettings);
@@ -80,6 +122,25 @@ public:
     void SetViewer(Viewer* pViewer);
     void SetStepByStep(bool bSet);
     bool GetStepByStep();
+    //yolo
+    void SetDetector(YoloDetection* pDetector);
+    void UpdateDynamicTrajectories(const std::vector<cv::Rect>& box_old, const std::vector<cv::Rect>& box_new,const std::vector<int>& assignment,  cv::Mat imDepth, std::vector<std::string>classNames_new);
+    void PublishTrajectoriesToRviz();
+    void PublishTrajectoriesToPython();
+    void predictionCallback(const std_msgs::String::ConstPtr& msg);
+    void CheckPredictedCollision();
+    void SaveTrajectoriesToFile();
+    cv::Point3f getPredictedPosition(int traj_id, int frame_id);
+    // 辅助函数
+    void recordTrajectoryLoss(int traj_id, int frame_id, double timestamp);
+    void recordTrajectoryRecovery(int traj_id, int frame_id, double timestamp);
+    void recordTrajectoryTermination(int traj_id, int frame_id);
+    void printFinalStatistics();
+    void setTotalFrames(int total) { mTotalFrames = total; }
+    void CountTrajectoryLife(const TrajectoryPlotter& traj);
+
+
+
 
     // Load new settings
     // The focal lenght should be similar or scale prediction will fail when projecting points
@@ -105,6 +166,8 @@ public:
     //DEBUG
     void SaveSubTrajectory(string strNameFile_frames, string strNameFile_kf, string strFolder="");
     void SaveSubTrajectory(string strNameFile_frames, string strNameFile_kf, Map* pMap);
+
+
 
     float GetImageScale();
 
@@ -139,6 +202,73 @@ public:
     Frame mLastFrame;
 
     cv::Mat mImGray;
+    cv::Mat mImRGB;   // adding for color point map  by zoe
+    cv::Mat imDepth; // adding mImDepth member to realize pointcloud view
+//yolo
+    cv::Mat mask;
+    cv::Mat box;
+    cv::Mat mDynamicMaskall;
+    std::vector<cv::Rect> box_old;               // 存储普通边界框
+    std::vector<cv::Rect> box_new;               // 存储普通边界框
+    std::vector<std::string>classNames_old;
+    std::vector<std::string>classNames_new;
+    std::vector<TrajectoryPlotter> mDynamicTrajectories; // 管理所有轨迹的容器
+    int mnNextTrajectoryId = 0;// 用于生成下一个唯一轨迹ID的计数器
+    std::vector<int> mPrevDynamicObjTrajIds;  // 上一帧每个动态目标对应的轨迹ID
+    ros::Publisher mTrajectoryMarkerPub;//向rivz传轨迹的
+    ros::Publisher mTrackPub; //向python传轨迹的
+
+    int mLastPythonPublishFrame = -1;  // 上一次发布 Python 的帧ID
+    const int kPythonPublishIntervalFrame = 20;  // 每隔 12 帧发送一次预测
+    
+    int mnPlotCount = 0;                // 计数器，避免文件名重复
+
+    ros::Subscriber mPredTrajSub;// 接收 Python 预测轨迹
+    
+    ros::NodeHandle mNh;
+
+    double time_yolo_total = 0;
+    double time_tracking_total = 0;
+    double time_traj_total = 0;
+    double time_python_total = 0;
+
+    int time_count = 0;
+
+
+    bool use_prediction_module = true; 
+
+
+    // 统计变量
+    int total_reappeared_targets = 0;       // 被遮挡后重新出现的总次数
+    int id_kept_success_count = 0;          // 保持原ID的次数（遮挡后恢复且ID不变）
+    int trajectory_termination_count = 0;   // 轨迹中断事件总数
+    double total_recovery_time = 0.0;       // 恢复时间总和（秒）
+    int recovery_event_count = 0;           // 成功恢复事件次数
+    
+    // 记录每个轨迹的丢失状态（用于计算恢复时间）
+    std::map<int, TrajectoryStatistics> traj_loss_map;
+    
+    // 记录视频总时长（需要在实验开始时记录第一帧和最后一帧的时间戳）
+    double video_start_time = 0.0;
+    double video_end_time = 0.0;
+    bool video_start_recorded = false;
+
+    int mTotalFrames = 0;
+    int mProcessedFrames = 0;
+    const int TOTAL_FRAMES = 700; 
+
+    long long mTotalTrackFrames = 0;    // 所有轨迹总寿命
+    int mTotalTrajectories = 0;         // 总轨迹数量
+    int mValidTrajectories = 0;         // 有效轨迹数（寿命 > N 帧）
+    const int mValidThresh = 30;        // 有效轨迹阈值：超过10帧算有效
+
+
+   
+
+
+
+
+//yolo
 
     // Initialization Variables (Monocular)
     std::vector<int> mvIniLastMatches;
@@ -283,6 +413,9 @@ protected:
     MapDrawer* mpMapDrawer;
     bool bStepByStep;
 
+    // Yolo
+    YoloDetection* mpDetector;
+
     //Atlas
     Atlas* mpAtlas;
 
@@ -356,7 +489,7 @@ protected:
     Sophus::SE3f mTlr;
 
     void newParameterLoader(Settings* settings);
-
+    boost::shared_ptr<PointCloudMapping> mpPointCloudMapping;
 #ifdef REGISTER_LOOP
     bool Stop();
 

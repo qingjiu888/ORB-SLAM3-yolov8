@@ -53,7 +53,7 @@ public:
 
     void GrabImage(const sensor_msgs::ImageConstPtr& msg);
     cv::Mat GetImage(const sensor_msgs::ImageConstPtr &img_msg);
-    void SyncWithImu();
+    void SyncWithImu();//SyncWithImu 用于同步图像和IMU数据，并在同步后使用这些数据来跟踪单目SLAM系统中的相机姿态。
 
     queue<sensor_msgs::ImageConstPtr> img0Buf;
     std::mutex mBufMutex;

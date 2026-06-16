@@ -32,6 +32,7 @@
 
 #include"ViewerAR.h"
 
+
 using namespace std;
 
 
@@ -148,7 +149,12 @@ void ImageGrabber::GrabImage(const sensor_msgs::ImageConstPtr& msg)
     }
     cv::Mat im = cv_ptr->image.clone();
     cv::Mat imu;
-    cv::Mat Tcw = mpSLAM->TrackMonocular(cv_ptr->image,cv_ptr->header.stamp.toSec());
+    //cv::Mat Tcw = mpSLAM->TrackMonocular(cv_ptr->image,cv_ptr->header.stamp.toSec());
+    Sophus::SE3f Tcw_sophus = mpSLAM->TrackMonocular(cv_ptr->image, cv_ptr->header.stamp.toSec());
+    // 将 Sophus::SE3f 转换为 cv::Mat
+    Eigen::Matrix4f eigen_matrix = Tcw_sophus.matrix(); // 获取4x4矩阵
+    cv::Mat Tcw = cv::Mat(4, 4, CV_32F, eigen_matrix.data()); // 创建 cv::Mat
+
     int state = mpSLAM->GetTrackingState();
     vector<ORB_SLAM3::MapPoint*> vMPs = mpSLAM->GetTrackedMapPoints();
     vector<cv::KeyPoint> vKeys = mpSLAM->GetTrackedKeyPointsUn();

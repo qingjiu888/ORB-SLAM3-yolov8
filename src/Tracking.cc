@@ -28,11 +28,17 @@
 #include "KannalaBrandt8.h"
 #include "MLPnPsolver.h"
 #include "GeometricTools.h"
-
+#include "TrajectoryPlotter.h"
+#include "TrajectoryIO.h"
+#include "json.hpp"
 #include <iostream>
 
 #include <mutex>
 #include <chrono>
+
+#include <fstream>
+#include <ctime>
+#include <iomanip>
 
 
 using namespace std;
@@ -41,9 +47,9 @@ namespace ORB_SLAM3
 {
 
 
-Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, MapDrawer *pMapDrawer, Atlas *pAtlas, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
+Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, MapDrawer *pMapDrawer, Atlas *pAtlas,boost::shared_ptr<PointCloudMapping> pPointCloud, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
     mState(NO_IMAGES_YET), mSensor(sensor), mTrackedFr(0), mbStep(false),
-    mbOnlyTracking(false), mbMapUpdated(false), mbVO(false), mpORBVocabulary(pVoc), mpKeyFrameDB(pKFDB),
+    mbOnlyTracking(false), mbMapUpdated(false), mbVO(false), mpORBVocabulary(pVoc), mpPointCloudMapping(pPointCloud),mpKeyFrameDB(pKFDB),
     mbReadyToInitializate(false), mpSystem(pSys), mpViewer(NULL), bStepByStep(false),
     mpFrameDrawer(pFrameDrawer), mpMapDrawer(pMapDrawer), mpAtlas(pAtlas), mnLastRelocFrameId(0), time_recently_lost(5.0),
     mnInitialFrameId(0), mbCreatedMap(false), mnFirstFrameId(0), mpCamera2(nullptr), mpLastKeyFrame(static_cast<KeyFrame*>(NULL))
@@ -97,6 +103,15 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
     initID = 0; lastID = 0;
     mbInitWith3KFs = false;
     mnNumDataset = 0;
+//yolo
+
+
+    // 初始化发布器
+    mTrajectoryMarkerPub =  mNh.advertise<visualization_msgs::MarkerArray>("dynamic_trajectories", 10);
+    mTrackPub =  mNh.advertise<std_msgs::String>("/track_in", 1);
+    mPredTrajSub =  mNh.subscribe("/track_out",1,&Tracking::predictionCallback,this);
+
+//yolo
 
     vector<GeometricCamera*> vpCams = mpAtlas->GetAllCameras();
     std::cout << "There are " << vpCams.size() << " cameras in the atlas" << std::endl;
@@ -1439,6 +1454,11 @@ void Tracking::SetViewer(Viewer *pViewer)
     mpViewer=pViewer;
 }
 
+void Tracking::SetDetector(YoloDetection *pDetector)
+{
+    mpDetector = pDetector;
+}
+
 void Tracking::SetStepByStep(bool bSet)
 {
     bStepByStep = bSet;
@@ -1519,9 +1539,74 @@ Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat 
 
 Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, const double &timestamp, string filename)
 {
-    mImGray = imRGB;
-    cv::Mat imDepth = imD;
+    if (!video_start_recorded) {
+        video_start_time = timestamp;
+        video_start_recorded = true;
+    }
+    video_end_time = timestamp;  // 每帧更新，最终为最后一帧时间
 
+    mImRGB = imRGB.clone();
+    mImGray = imRGB.clone();
+    imDepth = imD.clone();
+    
+
+
+    // Yolo
+    cv::Mat InputImage;
+    InputImage = imRGB.clone();
+
+    auto t_yolo_start = std::chrono::high_resolution_clock::now();
+    mpDetector->GetImage(InputImage);
+    mpDetector->Detect();
+    auto t_yolo_end = std::chrono::high_resolution_clock::now();
+    double yolo_time =std::chrono::duration<double,std::milli>(t_yolo_end - t_yolo_start).count();
+    time_yolo_total += yolo_time;
+    
+    mpORBextractorLeft->mvDynamicMask = mpDetector->mvDynamicMask;
+    mpORBextractorLeft->mvDynamicArea = mpDetector->mvDynamicArea;
+
+    mask = mpDetector->mask.clone();
+    // 假设 depth 图像尺寸已知（例如 480x640）
+    box = cv::Mat::zeros(imDepth.size(), CV_8UC1);
+    for (const auto& rect : mpDetector->box) {
+        cv::rectangle(box, rect, cv::Scalar(255), cv::FILLED);
+    }
+    box_old = box_new;
+    classNames_old=classNames_new;
+    box_new = mpDetector->box;
+    classNames_new =  mpDetector->classNames;
+    mDynamicMaskall = mpDetector->mDynamicMaskall.clone();
+    auto mask_ptr_local = std::make_shared<cv::Mat>(mpDetector->mask.clone());
+    auto dynamicMaskall_ptr_local = std::make_shared<cv::Mat>(mpDetector->mDynamicMaskall.clone());
+    {
+        std::unique_lock<std::mutex> lock(mpViewer->mMutexPAFinsh);
+        mpViewer->mask_ptr = mask_ptr_local;               // Viewer 持有 shared_ptr，不直接使用原 Mat
+        mpViewer->mDynamicMaskall_ptr = dynamicMaskall_ptr_local;
+        
+    }
+    mpDetector->box.clear();
+    mpDetector->classNames.clear();
+    mpDetector->mvDynamicArea.clear();
+    mpDetector->mmDetectMap.clear();
+    // mpDetector->mask = cv::Mat();  
+    mpDetector->mvDynamicMask.clear();
+
+
+    // // 在分割操作之后记录结束时间
+    // auto endTime = std::chrono::high_resolution_clock::now();
+
+    // // 计算分割时间（以毫秒为单位）
+    // auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
+
+    // // 将分割时间添加到向量中
+    // segmentationTimes.push_back(duration);
+
+    // // 计算平均分割时间
+    // if (!segmentationTimes.empty()) {
+    //     double averageTime = std::accumulate(segmentationTimes.begin(), segmentationTimes.end(), 0.0) / segmentationTimes.size();
+    //     std::cout << "Average segmentation time: " << averageTime << " ms" << std::endl;
+    // }
+    //Yolo
     if(mImGray.channels()==3)
     {
         if(mbRGB)
@@ -1536,7 +1621,18 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
         else
             cvtColor(mImGray,mImGray,cv::COLOR_BGRA2GRAY);
     }
-
+    // if(mnNextTrajectoryId<1)
+    // {
+    //     std::cout << "====Raw Depth (CV_16U, unit = mm) ====" << std::endl;
+    //     for (int y = 0; y < imDepth.rows; ++y) {
+    //         for (int x = 0; x < imDepth.cols; ++x) {
+    //             // 读取 CV_16U 类型的深度值（单位：毫米）
+    //             unsigned short d = imDepth.at<unsigned short>(y, x);
+    //             std::cout << std::setw(6) << d << " ";
+    //         }
+    //         std::cout << std::endl;
+    //     }
+    // }
     if((fabs(mDepthMapFactor-1.0f)>1e-5) || imDepth.type()!=CV_32F)
         imDepth.convertTo(imDepth,CV_32F,mDepthMapFactor);
 
@@ -1545,7 +1641,17 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     else if(mSensor == System::IMU_RGBD)
         mCurrentFrame = Frame(mImGray,imDepth,timestamp,mpORBextractorLeft,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera,&mLastFrame,*mpImuCalib);
 
-
+    // if(mnNextTrajectoryId<1)
+    // {
+    //     std::cout << "==== Full Depth (CV_32F, unit = m) ====" << std::endl;
+    //     for (int y = 0; y < imDepth.rows; ++y) {
+    //         for (int x = 0; x < imDepth.cols; ++x) {
+    //             float d = imDepth.at<float>(y, x);
+    //             std::cout << std::fixed << std::setw(6) << std::setprecision(3) << d << " ";
+    //         }
+    //         std::cout << std::endl;
+    //     }
+    // }
 
 
 
@@ -1557,9 +1663,718 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     vdORBExtract_ms.push_back(mCurrentFrame.mTimeORB_Ext);
 #endif
 
+    auto t_track_start = std::chrono::high_resolution_clock::now();
     Track();
+    auto t_track_end = std::chrono::high_resolution_clock::now();
+    double tracking_time =std::chrono::duration<double,std::milli>(t_track_end - t_track_start).count();
+    time_tracking_total += tracking_time;
+
+    int cur_frame_id = mCurrentFrame.mnId;
+    // -------------------- 计算代价矩阵，利用匈牙利算法进行匹配 --------------------
+    auto t_traj_start = std::chrono::high_resolution_clock::now();
+    std::vector<std::vector<double>> costMatrix; 
+    costMatrix = generateCostMatrix(box_old, classNames_old, box_new, classNames_new);
+
+    if (costMatrix.empty() || costMatrix[0].empty()) {
+        vector<int> assignment;
+        // std::cerr << "Cost matrix is empty!" << std::endl;
+        UpdateDynamicTrajectories(box_old, box_new, assignment, imDepth, classNames_new);
+    }
+    else
+    {
+        HungarianAlgorithm HungAlgo;
+        vector<int> assignment;
+	    double cost = HungAlgo.Solve(costMatrix, assignment);
+        UpdateDynamicTrajectories(box_old,box_new,assignment,imDepth,classNames_new);
+
+    }
+    auto t_traj_end = std::chrono::high_resolution_clock::now();
+    double traj_time =std::chrono::duration<double,std::milli>(t_traj_end - t_traj_start).count();
+    time_traj_total += traj_time;
+    // SaveTrajectoriesToFile();
+
+    // 仅每隔 kPythonPublishIntervalFrame 帧发布一次
+    if (mLastPythonPublishFrame < 0 || cur_frame_id - mLastPythonPublishFrame >= kPythonPublishIntervalFrame)
+    {
+
+        PublishTrajectoriesToPython();
+        mLastPythonPublishFrame = cur_frame_id;
+    }
+    PublishTrajectoriesToRviz();
+    ros::spinOnce();
+    // ------------------------------------------------------------------------
+    // std::cout << "--------------------[任意] 按 Enter 继续发布轨迹...--------------" << std::endl;
+    // std::cin.get();          // 阻塞等待用户按回车
+
+    time_count++;
+
+    if(time_count % 100 == 0)
+    {
+        double avg_yolo = time_yolo_total / time_count;
+        double avg_track = time_tracking_total / time_count;
+        double avg_traj = time_traj_total / time_count;
+        double avg_py = time_python_total / time_count;
+
+        double total = avg_yolo + avg_track + avg_traj + avg_py;
+
+        std::cout << "\n========== Runtime Statistics ==========\n";
+
+        std::cout << "YOLO Detection: "
+                << avg_yolo << " ms\n";
+
+        std::cout << "ORB Tracking: "
+                << avg_track << " ms\n";
+
+        std::cout << "Trajectory Management: "
+                << avg_traj << " ms\n";
+
+        std::cout << "Python Communication: "
+                << avg_py << " ms\n";
+
+        std::cout << "TOTAL SLAM PIPELINE: "
+                << total << " ms  ("
+                << 1000.0/total << " FPS)\n";
+
+        std::cout << "========================================\n";
+    }
+
+    mProcessedFrames++;
+    if (mProcessedFrames >= TOTAL_FRAMES) {
+        printFinalStatistics();
+    }
 
     return mCurrentFrame.GetPose();
+}
+
+//yolo
+void Tracking::UpdateDynamicTrajectories(const std::vector<cv::Rect>& box_old, const std::vector<cv::Rect>& box_new, const std::vector<int>& assignment,  cv::Mat imDepth, std::vector<std::string>classNames_new)
+{   
+        // 输入参数检查
+    if (imDepth.empty()) {
+        std::cerr << "Error: Depth image is empty!" << std::endl;
+        return;
+    }
+    if (box_old.size() != assignment.size()) {
+        // std::cerr << "Error: box_old and assignment size mismatch!" << std::endl;
+        // std::cerr << "box_old.size:"<<box_old.size() << std::endl;
+        // std::cerr << "assignment.size:"<<assignment.size() << std::endl;
+        return;
+    }
+    if (box_old.empty()) {
+        // std::cerr << "Warning: No old boxes detected!" << std::endl;
+        for (auto& traj : mDynamicTrajectories) {
+            traj.mbActive = false;
+        }
+        
+    }
+    if (box_new.empty()) {
+        // std::cerr << "Warning: No new boxes detected!" << std::endl;
+        for (auto& traj : mDynamicTrajectories) {
+            traj.mbActive = false;
+        }
+        
+    }
+
+    std::vector<int> currDynamicObjTrajIds(box_new.size(), -1);// 当前帧每个目标对应的轨迹ID
+
+    // 1. 更新已存在的轨迹
+    if (!mPrevDynamicObjTrajIds.empty()) {
+        for (size_t i = 0; i < box_old.size(); ++i) {
+            int match_id = assignment[i];
+            int trajId = mPrevDynamicObjTrajIds[i];
+            
+            // 查找对应的轨迹
+            auto it = std::find_if(mDynamicTrajectories.begin(), mDynamicTrajectories.end(),
+                [trajId](const TrajectoryPlotter& traj) { return traj.mId == trajId; });
+            
+            if (it == mDynamicTrajectories.end()) {
+                // std::cerr << "Warning: Trajectory ID " << trajId << " not found!" << std::endl;
+                const cv::Rect& matched_box = box_new[match_id];
+                cv::Point2f center2d(matched_box.x + matched_box.width * 0.5f,
+                                   matched_box.y + matched_box.height * 0.5f);
+                
+                Sophus::SE3<float> pose = mCurrentFrame.GetPose();
+                // std::cout << "当前帧 (Frame ID: " << mCurrentFrame.mnId << ") 的位姿:" << std::endl;
+                // std::cout << "矩阵形式:\n" << pose.matrix() << std::endl;
+                
+                cv::Point3f center3d = compute3DPoint(imDepth, center2d, pose);
+
+                if (center3d != cv::Point3f(0, 0, 0)) {
+                        // 获取当前帧时间戳
+                    double timestamp = mCurrentFrame.mTimeStamp;
+
+                    // 创建新轨迹
+                    TrajectoryPlotter new_traj(mnNextTrajectoryId, center2d, center3d, timestamp, classNames_new[match_id]);
+                    mDynamicTrajectories.push_back(new_traj);
+                    // std::cout << "New trajectory " << new_traj.mId << " created." << std::endl;
+                    currDynamicObjTrajIds[match_id] = mnNextTrajectoryId;
+                    // 为下一个新目标准备ID
+                    mnNextTrajectoryId++;
+                    continue;
+                }
+            }
+            
+            if (match_id != -1) {
+                  // 成功匹配
+                if (it->lost_age > 0) {
+                    // 之前处于丢失状态，现在恢复了
+                    ROS_WARN("Traj %d: RECOVERED after lost_age=%d", it->mId, it->lost_age);
+                    recordTrajectoryRecovery(it->mId, mCurrentFrame.mnId, mCurrentFrame.mTimeStamp);
+                }
+                
+                const cv::Rect& matched_box = box_new[match_id];
+                cv::Point2f center2d(matched_box.x + matched_box.width * 0.5f,
+                                   matched_box.y + matched_box.height * 0.5f);
+                
+                Sophus::SE3<float> pose = mCurrentFrame.GetPose();
+                // std::cout << "当前帧 (Frame ID: " << mCurrentFrame.mnId << ") 的位姿:" << std::endl;
+                // std::cout << "矩阵形式:\n" << pose.matrix() << std::endl;
+                cv::Point3f center3d = compute3DPoint(imDepth, center2d, pose);
+
+                if (center3d != cv::Point3f(0, 0, 0)) {
+                    if (it->mvWorldPoints.size() < 2||
+                        cv::norm(center3d - it->mvWorldPoints.back()) < 0.75f) {
+                        it->AddPoint(center2d, center3d, mCurrentFrame.mTimeStamp);
+                    }
+                    
+                }
+                it->mbActive = true;
+                // std::cout << "轨迹 " << trajId << std::endl;
+                currDynamicObjTrajIds[match_id] = trajId;
+                it->lost_age = 0;
+                it->in_prediction_mode = false;
+                it->mbActive = true;
+            } else {
+                // 未匹配到目标
+                if (use_prediction_module && it->lost_age < it->max_lost_age) {
+                     if (it->lost_age == 1) {  // 第一次丢失，记录开始时间
+                        recordTrajectoryLoss(it->mId, mCurrentFrame.mnId, mCurrentFrame.mTimeStamp);
+                    }
+                    // 进入预测维持模式
+                    it->lost_age++;
+                    it->in_prediction_mode = true;
+                    it->mbActive = true;
+                    
+                    // 获取当前帧的预测位置
+                    cv::Point3f predicted_pos = getPredictedPosition(it->mId, mCurrentFrame.mnId);
+                    if (predicted_pos != cv::Point3f(0,0,0)) {
+                        // 将预测点加入轨迹（需标记为预测点，用于可视化和后续关联）
+                        cv::Point2f dummy_2d(-1, -1);
+                        it->AddPoint(dummy_2d, predicted_pos, mCurrentFrame.mTimeStamp, true); // 增加 is_predicted 参数
+                    }
+                } else {
+                    // 超过最大维持帧数或无预测模块，终止轨迹
+                    it->mbActive = false;
+                    CountTrajectoryLife(*it);
+                    // 记录轨迹中断事件（用于统计）
+                    recordTrajectoryTermination(it->mId, mCurrentFrame.mnId);
+                }
+            }
+        }
+    } else {
+        // std::cout << "No previous trajectories or size mismatch, skipping update" << std::endl;
+    }
+
+    // 2. 创建新轨迹（当前帧中未被匹配的目标）
+    for (size_t j = 0; j < box_new.size(); j++)
+    {
+        bool is_matched = (currDynamicObjTrajIds[j] != -1);
+        
+        if (!is_matched)
+        {   
+            // std::cout << "没有匹配 " << j << std::endl;
+            // --- 情况C：新目标 ---
+            const cv::Rect& new_box = box_new[j];
+            std::string classNames = classNames_new[j];
+
+            // 计算新目标的2D中心点
+            cv::Point2f center2d(
+                new_box.x + new_box.width * 0.5f,
+                new_box.y + new_box.height * 0.5f
+            );
+            Sophus::SE3<float> pose = mCurrentFrame.GetPose();
+            // std::cout << "当前帧 (Frame ID: " << mCurrentFrame.mnId << ") 的位姿:" << std::endl;
+            // std::cout << "矩阵形式:\n" << pose.matrix() << std::endl;
+            cv::Point3f center3d = compute3DPoint(imDepth,center2d,pose);
+            if (center3d != cv::Point3f(0, 0, 0)) {
+                // 获取当前帧时间戳
+                double timestamp = mCurrentFrame.mTimeStamp;
+
+                // 创建新轨迹
+                TrajectoryPlotter new_traj(mnNextTrajectoryId, center2d, center3d, timestamp, classNames);
+                mDynamicTrajectories.push_back(new_traj);
+                // std::cout << "New trajectory " << new_traj.mId << " created." << std::endl;
+                currDynamicObjTrajIds[j] = mnNextTrajectoryId;
+                // 为下一个新目标准备ID
+                mnNextTrajectoryId++;
+            }
+           
+        }
+    }
+    mPrevDynamicObjTrajIds=currDynamicObjTrajIds;
+}
+cv::Point3f Tracking::getPredictedPosition(int traj_id, int frame_id) {
+    auto it = std::find_if(mDynamicTrajectories.begin(), mDynamicTrajectories.end(),
+                           [traj_id](const TrajectoryPlotter& t){ return t.mId == traj_id; });
+    if (it != mDynamicTrajectories.end()) {
+        auto pred_it = it->predicted_frames.find(frame_id);
+        if (pred_it != it->predicted_frames.end())
+            return pred_it->second;
+    }
+    return cv::Point3f(0,0,0);
+}
+
+void Tracking::PublishTrajectoriesToRviz()
+{
+    if (!ros::ok()) {
+        return;
+    }
+
+    visualization_msgs::MarkerArray marker_array;
+    ros::Time now = ros::Time::now();
+
+    // 遍历所有动态轨迹
+    for (const auto& traj : mDynamicTrajectories)
+    {
+        // 如果轨迹没有点或者未被激活，则跳过
+        if ( traj.mvSmoothedWorldPoints.size() < 5 || !traj.mbActive) {
+            continue;
+        }
+        //std::cout << "发布轨迹 -------------------------------------------------" << std::endl;
+        // --- 1. 发布历史平滑轨迹 (从红到绿的渐变线) ---
+        // 为了实现渐变，我们将轨迹拆分为多个小线段
+        for (size_t i = 0; i < traj.mvSmoothedWorldPoints.size() - 1; ++i)
+        {
+            visualization_msgs::Marker line_segment_marker;
+            line_segment_marker.header.frame_id = "map";
+            line_segment_marker.header.stamp = ros::Time::now();
+            line_segment_marker.ns = "trajectory_history"; // 统一的命名空间
+            // 使用轨迹ID和线段索引来创建一个唯一的ID，避免覆盖
+            line_segment_marker.id = traj.mId * 100000 + i; 
+            line_segment_marker.type = visualization_msgs::Marker::LINE_STRIP;
+            line_segment_marker.action = visualization_msgs::Marker::ADD;
+            line_segment_marker.lifetime = ros::Duration(0.1); // 短生命周期，确保更新
+
+            // 设置线的宽度 (更细)
+            line_segment_marker.scale.x = 0.02; 
+
+            // 添加当前线段的两个端点
+            geometry_msgs::Point p1, p2;
+            p1.x = traj.mvSmoothedWorldPoints[i].x;
+            p1.y = traj.mvSmoothedWorldPoints[i].y;
+            p1.z = traj.mvSmoothedWorldPoints[i].z;
+            p2.x = traj.mvSmoothedWorldPoints[i+1].x;
+            p2.y = traj.mvSmoothedWorldPoints[i+1].y;
+            p2.z = traj.mvSmoothedWorldPoints[i+1].z;
+            line_segment_marker.points.push_back(p1);
+            line_segment_marker.points.push_back(p2);
+
+            // --- 渐变色逻辑 (从红到绿) ---
+            std_msgs::ColorRGBA c;
+            c.r = 1.0 - float(i)/traj.mvSmoothedWorldPoints.size(); // 红→绿渐变
+            c.g = float(i)/traj.mvSmoothedWorldPoints.size();
+            c.b = 0.0;
+            c.a = 1.0;
+            line_segment_marker.color = c;
+
+
+            marker_array.markers.push_back(line_segment_marker);
+        }
+
+         /* ============================================================
+         * 2. 类别标识（始终贴在历史轨迹末尾）
+         * ============================================================ */
+        const cv::Point3f& tail = traj.mvSmoothedWorldPoints.back();
+
+        visualization_msgs::Marker class_marker;
+        class_marker.header.frame_id = "map";
+        class_marker.header.stamp = now;
+        class_marker.ns = "trajectory_class";
+        class_marker.id = traj.mId;
+        class_marker.action = visualization_msgs::Marker::ADD;
+        class_marker.lifetime = ros::Duration(0.1); 
+
+        class_marker.pose.position.x = tail.x;
+        class_marker.pose.position.y = tail.y;
+        class_marker.pose.position.z = tail.z;
+        class_marker.pose.orientation.w = 1.0;
+
+        class_marker.scale.x = 0.12;
+        class_marker.scale.y = 0.12;
+        class_marker.scale.z = 0.12;
+
+        if (traj.mcategory == "person") {
+            class_marker.type = visualization_msgs::Marker::SPHERE;
+            class_marker.color.r = 0.0;
+            class_marker.color.g = 1.0;
+            class_marker.color.b = 0.0;
+        }
+        else if (traj.mcategory == "car") {
+            class_marker.type = visualization_msgs::Marker::CUBE;
+            class_marker.color.r = 1.0;
+            class_marker.color.g = 1.0;
+            class_marker.color.b = 0.0;
+        }
+        else {
+            class_marker.type = visualization_msgs::Marker::CYLINDER;
+            class_marker.color.r = 1.0;
+            class_marker.color.g = 0.0;
+            class_marker.color.b = 1.0;
+        }
+        class_marker.color.a = 1.0;
+
+        marker_array.markers.push_back(class_marker);
+
+
+
+        // --- 3. 发布未来预测轨迹 (黄色线) ---
+        if (!traj.mvPredictedTrajectory.empty())
+        {
+            visualization_msgs::Marker future_line_marker;
+            future_line_marker.header.frame_id = "map";
+            future_line_marker.header.stamp = ros::Time::now();
+            future_line_marker.ns = "trajectory_future";
+            future_line_marker.id = traj.mId; // 使用轨迹ID作为Marker ID
+            future_line_marker.type = visualization_msgs::Marker::LINE_STRIP;
+            future_line_marker.action = visualization_msgs::Marker::ADD;
+            future_line_marker.lifetime = ros::Duration(0.1);
+            
+            // 设置线的宽度 (更细)
+            future_line_marker.scale.x = 0.02;
+
+            // 设置颜色为蓝色
+            future_line_marker.color.r = 1.0;
+            future_line_marker.color.g = 1.0;
+            future_line_marker.color.b = 0.0; // 蓝色
+            future_line_marker.color.a = 1.0; // 半透明
+
+             for (const auto& p : traj.mvPredictedTrajectory)
+            {
+                geometry_msgs::Point point;
+                point.x = p.x;;
+                point.y = p.y;
+                point.z = traj.mvSmoothedWorldPoints.empty() ? 0.0 :
+                          traj.mvSmoothedWorldPoints.back().z; // 使用历史轨迹最后一个点的高度
+                future_line_marker.points.push_back(point);
+            }
+
+
+            marker_array.markers.push_back(future_line_marker);
+
+
+            
+        }
+    }
+
+    // 发布所有Marker
+    mTrajectoryMarkerPub.publish(marker_array);
+}
+
+void Tracking::PublishTrajectoriesToPython()
+{
+    if (!ros::ok()) return;
+
+    json raw_data = json::array();
+
+    for (auto& traj : mDynamicTrajectories)
+    {
+        if (!traj.mbActive) continue;
+
+        auto vec = traj.ExportForPrediction(); // 原30Hz轨迹
+        // std::vector<std::vector<float>> sampled;
+
+        // // 每隔 frame_interval_sample 采样一次
+        // const int frame_interval_sample = kPythonPublishIntervalFrame; 
+        // for (size_t i = 0; i < vec.size(); i += frame_interval_sample)
+        // {
+        //     sampled.push_back(vec[i]);
+        // // }
+        // if (sampled.size() < 4) continue; // 避免轨迹太短
+        // raw_data.push_back(MakeTrajectoryJson(traj.mId, sampled));
+
+
+
+        if (vec.size() < 30) continue; // 避免轨迹太短
+        // 限制最大轨迹长度为90
+        const size_t MAX_LEN = 90;
+        if (vec.size() > MAX_LEN)
+        {
+            vec = std::vector<std::vector<float>>(vec.end() - MAX_LEN, vec.end());
+        }
+        raw_data.push_back(MakeTrajectoryJson(traj.mId, vec));
+    }
+
+    if (!raw_data.empty())
+    {
+        std_msgs::String msg;
+        msg.data = raw_data.dump();
+        mTrackPub.publish(msg);
+        std::cout << "发布======================================================================"  << std::endl;
+    }
+
+}
+
+
+void Tracking::predictionCallback(const std_msgs::String::ConstPtr& msg)
+{
+    ROS_INFO("\n[C++] ===== Received prediction result =====");
+
+    json pred_data;
+    try {
+        pred_data = json::parse(msg->data);
+    } catch (const std::exception& e) {
+        ROS_ERROR("JSON parse failed: %s", e.what());
+        return;
+    }
+
+    for (auto& obj : pred_data)
+    {
+        int target_id = obj["target_id"];
+        const auto& traj = obj["pred_traj"]; // [[px, py], ...]
+
+        // 查找对应轨迹
+        auto it = std::find_if(mDynamicTrajectories.begin(), mDynamicTrajectories.end(),
+                               [target_id](const TrajectoryPlotter& t){ return t.mId == target_id; });
+        if (it == mDynamicTrajectories.end())
+            continue;
+
+        it->mvPredictedTrajectory.clear();
+
+        // 记录预测起始帧号（使用请求预测时的帧号，需从 msg 中获取）
+        // 如果 Python 端没有返回起始帧号，可以临时用当前帧号（有误差）
+        int base_frame = mCurrentFrame.mnId;  // 注意：可能不准确，建议 Python 返回时带上
+
+        for (size_t t_idx = 0; t_idx < traj.size(); ++t_idx)
+        {
+            float x = traj[t_idx][0].get<float>();
+            float y = traj[t_idx][1].get<float>();
+            float z = 0.0f;
+
+            if (!it->mvSmoothedWorldPoints.empty())
+                z = it->mvSmoothedWorldPoints.back().z;
+
+            cv::Point3f pt(x, y, z);
+            it->mvPredictedTrajectory.push_back(pt);
+
+            // ✅ 填充 predicted_frames（移到循环内）
+            int future_frame_id = base_frame + t_idx + 1;
+            it->predicted_frames[future_frame_id] = pt;
+        }
+    }
+    
+    ROS_INFO("[C++] ===== End of prediction =====\n");
+    CheckPredictedCollision();
+}
+
+
+void Tracking::CheckPredictedCollision()
+{
+    const float SAFE_DIST = 1.5f;   // 安全距离(米)
+    const float DT = 0.1f;          // 预测时间间隔(与你模型一致)
+
+    for (size_t i = 0; i < mDynamicTrajectories.size(); ++i)
+    {
+        auto& traj_i = mDynamicTrajectories[i];
+        if (!traj_i.mbActive || traj_i.mvPredictedTrajectory.empty())
+            continue;
+
+        for (size_t j = i+1; j < mDynamicTrajectories.size(); ++j)
+        {
+            auto& traj_j = mDynamicTrajectories[j];
+            if (!traj_j.mbActive || traj_j.mvPredictedTrajectory.empty())
+                continue;
+
+            int T = std::min(traj_i.mvPredictedTrajectory.size(),
+                             traj_j.mvPredictedTrajectory.size());
+
+            for (int t = 0; t < T; ++t)
+            {
+                float d = cv::norm(
+                    traj_i.mvPredictedTrajectory[t] -
+                    traj_j.mvPredictedTrajectory[t]);
+
+                if (d < SAFE_DIST)
+                {
+                    float ttc = t * DT;
+
+                    ROS_WARN_STREAM(
+                        "[Collision Warning] Obj "
+                        << traj_i.mId << " & " << traj_j.mId
+                        << "  TTC=" << ttc << "s  dist=" << d);
+
+                    // 可扩展：发布风险话题 / 保存日志
+                    break;
+                }
+            }
+        }
+    }
+}
+
+
+
+void Tracking::SaveTrajectoriesToFile()
+{
+    // 静态变量：只在第一次调用时创建文件
+    static std::ofstream trajectoryFile;
+    static bool fileOpened = false;
+    
+    // 第一次调用时打开文件
+    if (!fileOpened) {
+        // 生成带时间戳的文件名
+        time_t now = time(nullptr);
+        char timestamp[20];
+        strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", localtime(&now));
+        
+        std::string filename = "trajectories_" + std::string(timestamp) + ".txt";
+        trajectoryFile.open(filename);
+        
+        if (trajectoryFile.is_open()) {
+            fileOpened = true;
+            trajectoryFile << "# frame_number pedestrian_id pos_x pos_z pos_y v_x v_z v_y\n";
+            std::cout << "轨迹文件已创建: " << filename << std::endl;
+        } else {
+            std::cerr << "无法创建轨迹文件!" << std::endl;
+            return;
+        }
+    }
+    
+    // 使用当前帧的mnId作为帧号
+    int current_frame = mCurrentFrame.mnId;
+    
+    // 遍历所有动态轨迹
+    for (const auto& traj : mDynamicTrajectories)
+    {
+        if (!traj.mbActive || traj.mvWorldPoints.empty()) {
+            continue;
+        }
+        
+        const cv::Point3f& current_pos = traj.mvWorldPoints.back();
+        
+        // 计算速度
+        cv::Point3f velocity(0, 0, 0);
+        if (traj.mvWorldPoints.size() >= 2) {
+            const cv::Point3f& prev_pos = traj.mvWorldPoints[traj.mvWorldPoints.size() - 2];
+            double time_diff = traj.mvTimestamps.back() - traj.mvTimestamps[traj.mvTimestamps.size() - 2];
+            if (time_diff > 0) {
+                velocity.x = (current_pos.x - prev_pos.x) / time_diff;
+                velocity.y = (current_pos.y - prev_pos.y) / time_diff;
+                velocity.z = (current_pos.z - prev_pos.z) / time_diff;
+            }
+        }
+        
+        // 写入文件
+        trajectoryFile << current_frame << " "
+                       << traj.mId << " "
+                       << std::fixed << std::setprecision(6)
+                       << current_pos.x << " "  // pos_x
+                       << current_pos.z << " "  // pos_z
+                       << current_pos.y << " "  // pos_y
+                       << velocity.x << " "     // v_x
+                       << velocity.z << " "   // v_z
+                       << velocity.y << "\n";     // v_y
+                       
+    }
+    
+    trajectoryFile.flush();
+}
+void Tracking::recordTrajectoryTermination(int traj_id, int frame_id) {
+    trajectory_termination_count++;
+    // 可选：输出到日志
+    std::cout << "[Terminate] Traj " << traj_id << " at frame " << frame_id << std::endl;
+}
+void Tracking::recordTrajectoryLoss(int traj_id, int frame_id, double timestamp) {
+    if (traj_loss_map.find(traj_id) == traj_loss_map.end()) {
+        TrajectoryStatistics stat;
+        stat.trajectory_id = traj_id;
+        stat.lost_start_frame = frame_id;
+        stat.lost_start_time = timestamp;
+        stat.is_recovered = false;
+        traj_loss_map[traj_id] = stat;
+    }
+}
+void Tracking::recordTrajectoryRecovery(int traj_id, int frame_id, double timestamp) {
+    auto it = traj_loss_map.find(traj_id);
+    if (it != traj_loss_map.end() && !it->second.is_recovered) {
+        it->second.is_recovered = true;
+        it->second.recovered_frame = frame_id;
+        it->second.recovered_time = timestamp;
+        it->second.id_kept = true;
+        
+        total_reappeared_targets++;
+        id_kept_success_count++;
+        
+        double recovery_time = timestamp - it->second.lost_start_time;
+        total_recovery_time += recovery_time;
+        recovery_event_count++;
+        
+        ROS_INFO("Traj %d recovered after %.3f sec", traj_id, recovery_time);
+    }
+}
+
+void Tracking::printFinalStatistics()
+{
+    double total_duration_minutes = (video_end_time - video_start_time) / 60.0;
+    if (total_duration_minutes <= 0) {
+        total_duration_minutes = 1.0;
+    }
+
+    // ===================== 原有指标 =====================
+    double id_success_rate = 0.0;
+    if (total_reappeared_targets > 0) {
+        id_success_rate = 100.0 * id_kept_success_count / total_reappeared_targets;
+    }
+
+    double termination_rate = trajectory_termination_count / total_duration_minutes;
+    double avg_recovery_time = 0.0;
+    if (recovery_event_count > 0) {
+        avg_recovery_time = total_recovery_time / recovery_event_count;
+    }
+
+    // ===================== 新增指标：论文用 =====================
+    double avg_track_life = 0.0;
+    if(mTotalTrajectories > 0)
+        avg_track_life = (double)mTotalTrackFrames / mTotalTrajectories;
+
+    double valid_ratio = 0.0;
+    if(mTotalTrajectories > 0)
+        valid_ratio = 100.0 * mValidTrajectories / mTotalTrajectories;
+
+    // ===================== 最终输出 =====================
+    std::cout << "\n=====================================================\n";
+    std::cout << "       TRAJECTORY PREDICTION ABLEATION RESULTS        \n";
+    std::cout << "=====================================================\n";
+    std::cout << "Use prediction module:     " << (use_prediction_module ? "ON" : "OFF") << "\n";
+    std::cout << "Total time:                " << total_duration_minutes << " min\n";
+    std::cout << "-----------------------------------------------------\n";
+    std::cout << "Avg trajectory life (frames):   " << avg_track_life << "\n";
+    std::cout << "Valid trajectory ratio (%):     " << valid_ratio << "\n";
+    std::cout << "Termination rate (/min):        " << termination_rate << "\n";
+    std::cout << "Avg recovery time (s):          " << avg_recovery_time << "\n";
+    std::cout << "ID keep rate (%):               " << id_success_rate << "\n";
+    std::cout << "=====================================================\n";
+
+    // 保存到文件方便写论文
+    std::ofstream f("ablation_final_results.txt", std::ios::app);
+    f << "use_prediction:    " << use_prediction_module << "\n";
+    f << "avg_life:          " << avg_track_life << "\n";
+    f << "valid_ratio:       " << valid_ratio << "\n";
+    f << "termination_rate:  " << termination_rate << "\n";
+    f << "avg_recovery:      " << avg_recovery_time << "\n";
+    f << "-----------------------------------------\n";
+    f.close();
+}
+void Tracking::CountTrajectoryLife(const TrajectoryPlotter& traj)
+{
+    // 统计总帧数
+    int life = traj.mvWorldPoints.size();
+    if(life <= 0) return;
+
+    mTotalTrackFrames += life;
+    mTotalTrajectories++;
+
+    // 有效轨迹：超过一定长度
+    if(life >= mValidThresh)
+        mValidTrajectories++;
 }
 
 
@@ -3335,7 +4150,8 @@ void Tracking::CreateNewKeyFrame()
     mpLocalMapper->InsertKeyFrame(pKF);
 
     mpLocalMapper->SetNotStop(false);
-
+    // insert Key Frame into point cloud viewer
+    mpPointCloudMapping->insertKeyFrame(pKF,  this->mImRGB, this->imDepth, this->mask,this->box,this->mDynamicMaskall);
     mnLastKeyFrameId = mCurrentFrame.mnId;
     mpLastKeyFrame = pKF;
 }

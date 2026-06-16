@@ -402,8 +402,14 @@ Plane* ViewerAR::DetectPlane(const cv::Mat Tcw, const std::vector<MapPoint*> &vM
         {
             if(pMP->Observations()>5)
             {
-                vPoints.push_back(pMP->GetWorldPos());
-                vPointMP.push_back(pMP);
+               // vPoints.push_back(pMP->GetWorldPos());
+               // vPointMP.push_back(pMP);
+ 		// 获取世界坐标并转换为 cv::Mat
+           	 Eigen::Vector3f worldPos = pMP->GetWorldPos();
+           	 cv::Mat Xw(3, 1, CV_32F, worldPos.data()); // 将 Eigen::Vector3f 转换为 cv::Mat
+
+           	 vPoints.push_back(Xw); // 将 cv::Mat 添加到 vPoints
+           	 vPointMP.push_back(pMP); // 添加 MapPoint 到 vPointMP
             }
         }
     }
@@ -527,10 +533,19 @@ void Plane::Recompute()
         MapPoint* pMP = mvMPs[i];
         if(!pMP->isBad())
         {
-            cv::Mat Xw = pMP->GetWorldPos();
-            o+=Xw;
-            A.row(nPoints).colRange(0,3) = Xw.t();
-            nPoints++;
+            //cv::Mat Xw = pMP->GetWorldPos();
+            //o+=Xw;
+            //A.row(nPoints).colRange(0,3) = Xw.t();
+            //nPoints++;
+		// 获取世界坐标
+		Eigen::Vector3f worldPos = pMP->GetWorldPos();
+    
+    		// 将 Eigen::Vector3f 转换为 cv::Mat
+    		cv::Mat Xw(3, 1, CV_32F, worldPos.data()); // 使用 data() 获取指向数据的指针
+    
+    		o += Xw; // 假设 o 是 cv::Mat 类型，进行累加
+    		A.row(nPoints).colRange(0, 3) = Xw.t(); // 将 Xw 转置后赋值给 A 的相应行
+    		nPoints++;
         }
     }
     A.resize(nPoints);
